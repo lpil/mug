@@ -3,12 +3,29 @@ import gleam/dynamic.{type Dynamic}
 import gleam/erlang/atom
 import gleam/erlang/charlist.{type Charlist}
 import gleam/erlang/process
+import gleam/list
+import gleam/option.{type Option, None, Some}
 import gleam/result
+import gleam/string
+import mug/internal/ssl_options.{
+  type CertKeyConf, type SslOption, Cacertfile, Cacerts, CertsKeys, Verify,
+  VerifyNone, VerifyPeer, combined_cert_into_cacerts,
+  combined_certs_into_der_encoded, der_into_cacerts,
+}
+import mug/internal/system_cacerts
 
-/// A TCP socket, used to send and receive TCP messages.
-pub type Socket
+/// A socket created by Erlang's `gen_tcp:connect`
+type TcpSocket
 
-type DoNotLeak
+/// A socket created by Erlang's `ssl:connect`
+type SslSocket
+
+/// A mug socket, which may be a TCP or SSL (TLS) socket
+/// underneath, depending on how it was created.
+pub opaque type Socket {
+  TcpSocket(TcpSocket)
+  SslSocket(SslSocket)
+}
 
 /// Errors that can occur when establishing a TCP connection.
 ///
@@ -18,6 +35,88 @@ pub type ConnectError {
   ConnectFailedBoth(ipv4: Error, ipv6: Error)
 }
 
+/// Returns True if the given socket is a TLS connection (started either
+/// with `connect` or `upgrade`). Returns False if the socket is a
+/// plain-text TCP connection.
+///
+pub fn socket_is_tls(socket: Socket) {
+  case socket {
+    SslSocket(_) -> True
+    TcpSocket(_) -> False
+  }
+}
+
+type DoNotLeak
+
+/// Error occured during a TLS operation.
+///
+/// Reference: https://www.erlang.org/doc/apps/ssl/ssl.html#t:tls_alert/0
+pub type TlsAlert {
+  CloseNotify
+  UnexpectedMessage
+  BadRecordMac
+  RecordOverflow
+  HandshakeFailure
+  BadCertificate
+  UnsupportedCertificate
+  CertificateRevoked
+  CertificateExpired
+  CertificateUnknown
+  IllegalParameter
+  UnknownCa
+  AccessDenied
+  DecodeError
+  DecryptError
+  ExportRestriction
+  ProtocolVersion
+  InsufficientSecurity
+  InternalError
+  InappropriateFallback
+  UserCanceled
+  NoRenegotiation
+  UnsupportedExtension
+  CertificateUnobtainable
+  UnrecognizedName
+  BadCertificateStatusResponse
+  BadCertificateHashValue
+  UnknownPskIdentity
+  NoApplicationProtocol
+}
+
+pub fn describe_tls_alert(ta: TlsAlert) -> String {
+  case ta {
+    CloseNotify -> "Close notification"
+    UnexpectedMessage -> "Unexpected message"
+    BadRecordMac -> "Bad MAC record"
+    RecordOverflow -> "Record overflow"
+    HandshakeFailure -> "Handshake failure"
+    BadCertificate -> "Bad certificate"
+    UnsupportedCertificate -> "Unsupported certificate"
+    CertificateRevoked -> "Revoked certificate"
+    CertificateExpired -> "Expired certificate"
+    CertificateUnknown -> "Unkown certificate"
+    IllegalParameter -> "Illegal parameter"
+    UnknownCa -> "Unknown CA"
+    AccessDenied -> "Access denied"
+    DecodeError -> "Decode error"
+    DecryptError -> "Decrypt error"
+    ExportRestriction -> "Export restriction"
+    ProtocolVersion -> "Protocol version"
+    InsufficientSecurity -> "Insufficient security"
+    InternalError -> "Internal Error"
+    InappropriateFallback -> "Inappropriate fallback"
+    UserCanceled -> "User canceled"
+    NoRenegotiation -> "No renegotiation"
+    UnsupportedExtension -> "Unsupported extension"
+    CertificateUnobtainable -> "Certificate unobtainable"
+    UnrecognizedName -> "Unrecognized name"
+    BadCertificateStatusResponse -> "Bad certificate status response"
+    BadCertificateHashValue -> "Bad certificate hash value"
+    UnknownPskIdentity -> "Unknown PSK identity"
+    NoApplicationProtocol -> "No application protocol"
+  }
+}
+
 /// Errors that can occur when working with TCP sockets.
 ///
 /// For more information on these errors see the Erlang documentation:
@@ -25,6 +124,18 @@ pub type ConnectError {
 /// - https://www.erlang.org/doc/man/inet#type-posix
 ///
 pub type Error {
+  /// Unable to get the OS supplied CA certificates. This error is only returned if the
+  /// `use_system_cacerts` option is set to `true` and the system's CA certificates
+  /// could not be retrieved.
+  SystemCacertificatesGetError(system_cacerts.SystemCacertificatesGetError)
+
+  // For connect only
+  /// An invalid option was passed
+  Options(opt: Dynamic)
+
+  /// TLS connection failed
+  TlsAlert(alert: TlsAlert, description: String)
+
   // https://www.erlang.org/doc/man/inet#type-posix
   /// Connection closed
   Closed
@@ -268,6 +379,12 @@ pub fn describe_error(error: Error) -> String {
     Estale -> "Stale file handle"
     Etxtbsy -> "Text file busy"
     Exdev -> "Cross-device link"
+    Options(opt) -> "Invalid option passed: " <> string.inspect(opt)
+    SystemCacertificatesGetError(err) ->
+      "Unable to get system certificates: "
+      <> system_cacerts.describe_error(err)
+    TlsAlert(alert:, description:) ->
+      "TLS Alert: " <> describe_tls_alert(alert) <> " - " <> description
   }
 }
 
@@ -295,7 +412,71 @@ pub type ConnectionOptions {
     /// The default is `Ipv6Preferred`.
     ///
     ip_version_preference: IpVersionPreference,
+    /// TLS configuration. Set to None to use unencrypted TCP. To use TLS,
+    /// use the convenience method `tls`.
+    ///
+    /// TLS is disabled by default.
+    /// 
+    tls: Option(TlsConfiguration),
   )
+}
+
+pub type TlsConfiguration {
+  /// Do not verify certificates. While this does allow you to use self-signed certificates.
+  /// It is highly recommended to not skip verification and instead add a custom CA.
+  DangerouslyDisableVerification
+
+  /// Uses these CA certificates and regular certificates to verify the server's certificate.
+  ///
+  /// The `use_system_cacerts` option makes mug use the system's CA certificates, which are
+  /// usually set to a group of competent CAs who sign most of the web's certificates.
+  /// You may specifiy your own CA certificates with the `cacerts` option, and custom
+  /// certificates and their keys with the `certificates_keys` option.
+  ///
+  /// Note that specifying a PEM encoded CA certificate file will result in the system CA
+  /// certificates not being used. This is because of how the underlying [erlang implementation](https://www.erlang.org/doc/apps/ssl/ssl.html#t:client_option/0)
+  /// works. System CA certificates are passed as DER-encoded certificates, and DER encoded
+  /// certs override PEM-encoded ones. Therefore, if you wish to use a PEM encoded CA cert along
+  /// with the system's CA, you should decode the PEM into a DER using (`public_key:pem_decode`)[https://www.erlang.org/doc/apps/public_key/public_key.html#pem-api]
+  /// and use the DerEncodedCaCertificates variant instead.
+  VerifiedTls(
+    use_system_cacerts: Bool,
+    cacerts: Option(CaCertificates),
+    certificates_keys: List(CertificatesKeys),
+  )
+}
+
+/// The CA certificates to use
+pub type CaCertificates {
+  /// Use these der-encoded certificates as CA certificates.
+  DerEncodedCaCertificates(ca_certificates: List(BitArray))
+  /// Path to a pem-encoded file which contains CA certificates.
+  /// If this option is specified, then the system CA will not be used.
+  PemEncodedCaCertificates(ca_certificates_file: String)
+}
+
+pub type CertificatesKeys {
+  /// A list of DER-encoded certificates and their corresponding key.
+  DerEncodedCertificatesKeys(certificate: List(BitArray), key: DerEncodedKey)
+  /// Path to a file containing PEM-encoded certificates and their key, with an optional
+  /// password associated with the file containing the key.
+  PemEncodedCertificatesKeys(
+    certificate_path: String,
+    key_path: String,
+    password: Option(BitArray),
+  )
+}
+
+pub type DerEncodedKeyAlgorithm {
+  RSAPrivateKey
+  DSAPrivateKey
+  ECPrivateKey
+  PrivateKeyInfo
+}
+
+pub type DerEncodedKey {
+  /// A der-encoded key.
+  DerEncodedKey(algorithm: DerEncodedKeyAlgorithm, key: BitArray)
 }
 
 /// Create a new set of connection options.
@@ -306,6 +487,7 @@ pub fn new(host: String, port port: Int) -> ConnectionOptions {
     port: port,
     timeout: 1000,
     ip_version_preference: Ipv6Preferred,
+    tls: None,
   )
 }
 
@@ -354,48 +536,61 @@ pub type IpVersionPreference {
   Ipv6Preferred
 }
 
-/// Establish a TCP connection to the server specified in the connection
-/// options.
+/// Use TLS for the connection.
 ///
-/// Returns an error if the connection could not be established.
+/// This function must be called before any other functions that modify the TLS
+/// connection options.
 ///
-/// The socket is created in passive mode, meaning the the `receive` function is
-/// to be called to receive packets from the client. The
-/// `receive_next_packet_as_message` function can be used to switch the socket
-/// to active mode and receive the next packet as an Erlang message.
+/// Uses the system's CA certificates to verify the server's certificate.
 ///
+pub fn tls(options: ConnectionOptions) -> ConnectionOptions {
+  ConnectionOptions(
+    ..options,
+    tls: Some(
+      VerifiedTls(
+        use_system_cacerts: True,
+        cacerts: None,
+        certificates_keys: [],
+      ),
+    ),
+  )
+}
+
 pub fn connect(options: ConnectionOptions) -> Result(Socket, ConnectError) {
   let host = charlist.from_string(options.host)
-  let connect = fn(inet) {
-    let gen_options = [
-      inet,
-      // When data is received on the socket queue it in the TCP stack rather than
-      // sending it as an Erlang message to the socket owner's inbox.
-      Active(passive()),
-      // We want the data from the socket as bit arrays please, not lists.
-      Mode(Binary),
-    ]
-    gen_tcp_connect(host, options.port, gen_options, options.timeout)
+  let connect = fn(ip_ver: IpVersion) {
+    let tcp_opts = get_tcp_options(ip_ver)
+    case options.tls {
+      Some(tls_opts) -> {
+        use opts <- result.try(get_tls_options(tls_opts))
+        ssl_connect(host, options.port, tcp_opts, opts, options.timeout)
+        |> result.map(SslSocket)
+      }
+      None -> {
+        gen_tcp_connect(host, options.port, tcp_opts, options.timeout)
+        |> result.map(TcpSocket)
+      }
+    }
   }
   case options.ip_version_preference {
-    Ipv4Only -> connect(Inet) |> result.map_error(ConnectFailedIpv4)
-    Ipv6Only -> connect(Inet6) |> result.map_error(ConnectFailedIpv6)
+    Ipv4Only -> connect(Ipv4) |> result.map_error(ConnectFailedIpv4)
+    Ipv6Only -> connect(Ipv6) |> result.map_error(ConnectFailedIpv6)
 
     Ipv4Preferred ->
-      case connect(Inet) {
+      case connect(Ipv4) {
         Ok(conn) -> Ok(conn)
         Error(ipv4) ->
-          case connect(Inet6) {
+          case connect(Ipv6) {
             Ok(conn) -> Ok(conn)
             Error(ipv6) -> Error(ConnectFailedBoth(ipv4:, ipv6:))
           }
       }
 
     Ipv6Preferred ->
-      case connect(Inet6) {
+      case connect(Ipv6) {
         Ok(conn) -> Ok(conn)
         Error(ipv6) ->
-          case connect(Inet) {
+          case connect(Ipv4) {
             Ok(conn) -> Ok(conn)
             Error(ipv4) -> Error(ConnectFailedBoth(ipv4:, ipv6:))
           }
@@ -403,17 +598,25 @@ pub fn connect(options: ConnectionOptions) -> Result(Socket, ConnectError) {
   }
 }
 
-type ModeValue {
-  Binary
+/// Returns the default gen_tcp options for mug
+fn get_tcp_options(ip_ver: IpVersion) -> List(GenTcpOption) {
+  [
+    case ip_ver {
+      Ipv4 -> Inet
+      Ipv6 -> Inet6
+    },
+    // When data is received on the socket queue it in the TCP stack rather than
+    // sending it as an Erlang message to the socket owner's inbox.
+    Active(passive()),
+    // We want the data from the socket as bit arrays please, not lists.
+    Mode(Binary),
+  ]
 }
 
-type ActiveValue
-
-@external(erlang, "mug_ffi", "passive")
-fn passive() -> ActiveValue
-
-@external(erlang, "mug_ffi", "active_once")
-fn active_once() -> ActiveValue
+type IpVersion {
+  Ipv6
+  Ipv4
+}
 
 type GenTcpOption {
   /// Use IPv4
@@ -424,13 +627,142 @@ type GenTcpOption {
   Mode(ModeValue)
 }
 
+type ActiveValue
+
+type ModeValue {
+  Binary
+}
+
+@external(erlang, "mug_ffi", "passive")
+fn passive() -> ActiveValue
+
+@external(erlang, "mug_ffi", "active_once")
+fn active_once() -> ActiveValue
+
 @external(erlang, "gen_tcp", "connect")
 fn gen_tcp_connect(
   host: Charlist,
   port: Int,
   options: List(GenTcpOption),
   timeout: Int,
-) -> Result(Socket, Error)
+) -> Result(TcpSocket, Error)
+
+@external(erlang, "mug_ffi", "ssl_connect")
+fn ssl_connect(
+  host: Charlist,
+  port: Int,
+  tcp_options: List(GenTcpOption),
+  options: List(SslOption),
+  timeout: Int,
+) -> Result(SslSocket, Error)
+
+fn get_tls_options(opts: TlsConfiguration) -> Result(List(SslOption), Error) {
+  case opts {
+    DangerouslyDisableVerification -> Ok([Verify(VerifyNone)])
+    VerifiedTls(system, cacerts, certificates_keys) -> {
+      use cacerts <- result.try(get_cacerts_opt(system, cacerts))
+      Ok([
+        Verify(VerifyPeer),
+        cacerts,
+        CertsKeys(get_certs_keys(certificates_keys)),
+      ])
+    }
+  }
+}
+
+fn get_cacerts_opt(
+  system: Bool,
+  cacerts: Option(CaCertificates),
+) -> Result(SslOption, Error) {
+  case system, cacerts {
+    False, Some(DerEncodedCaCertificates(cacerts)) ->
+      Ok(Cacerts(der_into_cacerts(cacerts)))
+    True, Some(DerEncodedCaCertificates(cacerts)) -> {
+      let certs =
+        system_cacerts.get()
+        |> result.map(combined_certs_into_der_encoded)
+        |> result.map_error(SystemCacertificatesGetError)
+      use certs <- result.try(certs)
+      Ok(Cacerts(der_into_cacerts(list.flatten([certs, cacerts]))))
+    }
+    _, Some(PemEncodedCaCertificates(cacerts)) ->
+      Ok(Cacertfile(charlist.from_string(cacerts)))
+    True, None -> {
+      let certs =
+        system_cacerts.get() |> result.map_error(SystemCacertificatesGetError)
+      use certs <- result.try(certs)
+      Ok(Cacerts(combined_cert_into_cacerts(certs)))
+    }
+    False, None -> Ok(Cacerts(der_into_cacerts([])))
+  }
+}
+
+@external(erlang, "mug_ffi", "get_certs_keys")
+fn get_certs_keys(certs_keys: List(CertificatesKeys)) -> List(CertKeyConf)
+
+@external(erlang, "mug_ffi", "ssl_upgrade")
+fn ssl_upgrade(
+  socket: TcpSocket,
+  options: List(SslOption),
+  timeout: Int,
+) -> Result(SslSocket, Error)
+
+/// Upgrade a plain TCP connection to TLS.
+///
+/// Accepts a socket and performs the client-side TLS handshake. This
+/// may not work on all TCP servers.
+///
+/// If the socket is already a TLS socket, this function does nothing.
+///
+/// Returns an error if the connection could not be established.
+///
+/// The socket is created in passive mode, meaning the the `receive` function is
+/// to be called to receive packets from the client. The
+/// `receive_next_packet_as_message` function can be used to switch the socket
+/// to active mode and receive the next packet as an Erlang message.
+///
+pub fn upgrade(
+  socket: Socket,
+  config tls_opts: TlsConfiguration,
+  timeout timeout: Int,
+) -> Result(Socket, Error) {
+  case socket {
+    TcpSocket(socket) -> {
+      use opts <- result.try(get_tls_options(tls_opts))
+      ssl_upgrade(socket, opts, timeout)
+      |> result.map(SslSocket)
+    }
+    socket -> Ok(socket)
+  }
+}
+
+@external(erlang, "mug_ffi", "ssl_downgrade")
+fn ssl_downgrade(
+  socket: SslSocket,
+  milliseconds timeout: Int,
+) -> Result(#(TcpSocket, Option(BitArray)), Error)
+
+/// Attempts to downgrade the connection. If downgrade is not successful, the socket is closed.
+///
+/// On successful downgrade, it returns the downgraded TCP socket, and *optionally*
+/// some binary data that must be treated as the first bytes received on the
+/// downgraded connection. If the connection gets closed instead of getting
+/// downgraded, then the `Closed` error is returned.
+///
+/// If this function is called on a TCP socket, it will return the same socket
+/// and None for the downgraded data.
+///
+pub fn downgrade(
+  socket: Socket,
+  milliseconds timeout: Int,
+) -> Result(#(Socket, Option(BitArray)), Error) {
+  case socket {
+    SslSocket(sock) ->
+      ssl_downgrade(sock, timeout)
+      |> result.map(fn(x) { #(TcpSocket(x.0), x.1) })
+    TcpSocket(sock) -> Ok(#(TcpSocket(sock), None))
+  }
+}
 
 /// Send a message to the client.
 ///
@@ -475,7 +807,7 @@ pub fn receive_exact(
   gen_tcp_receive(socket, size, timeout_milliseconds: timeout)
 }
 
-@external(erlang, "gen_tcp", "recv")
+@external(erlang, "mug_ffi", "recv")
 fn gen_tcp_receive(
   socket: Socket,
   read_bytes_num: Int,
@@ -500,16 +832,32 @@ pub fn shutdown(socket: Socket) -> Result(Nil, Error)
 /// process that established the socket with the `connect` function.
 ///
 pub fn receive_next_packet_as_message(socket: Socket) -> Nil {
-  set_socket_options(socket, [Active(active_once())])
+  case socket {
+    TcpSocket(socket) -> set_tcp_socket_options(socket, [Active(active_once())])
+    SslSocket(socket) -> set_ssl_socket_options(socket, [Active(active_once())])
+  }
   Nil
 }
 
 @external(erlang, "inet", "setopts")
-fn set_socket_options(socket: Socket, options: List(GenTcpOption)) -> DoNotLeak
+fn set_tcp_socket_options(
+  socket: TcpSocket,
+  options: List(GenTcpOption),
+) -> DoNotLeak
+
+/// The SSL socket can accept both `ssl` and `tcp` options.
+/// Since this is an internal method, a generalisation has not been
+/// made for convenience.
+/// 
+@external(erlang, "ssl", "setopts")
+fn set_ssl_socket_options(
+  socket: SslSocket,
+  options: List(GenTcpOption),
+) -> DoNotLeak
 
 /// Messages that can be sent by the socket to the process that controls it.
 ///
-pub type TcpMessage {
+pub type Message {
   /// A packet has been received from the client.
   Packet(Socket, BitArray)
   /// The socket has been closed by the client.
@@ -526,7 +874,7 @@ pub type TcpMessage {
 ///
 pub fn select_tcp_messages(
   selector: process.Selector(t),
-  mapper: fn(TcpMessage) -> t,
+  mapper: fn(Message) -> t,
 ) -> process.Selector(t) {
   let tcp = atom.create("tcp")
   let closed = atom.create("tcp_closed")
@@ -538,9 +886,36 @@ pub fn select_tcp_messages(
   |> process.select_record(error, 2, map_tcp_message(mapper))
 }
 
-fn map_tcp_message(mapper: fn(TcpMessage) -> t) -> fn(Dynamic) -> t {
-  fn(message) { mapper(unsafe_decode(message)) }
+/// Configure a selector to receive messages from TLS sockets.
+///
+/// Note this will receive messages from all TLS sockets that the process
+/// controls, rather than any specific one. If you wish to only handle messages
+/// from one socket then use one process per socket.
+///
+pub fn select_tls_messages(
+  selector: process.Selector(t),
+  mapper: fn(Message) -> t,
+) -> process.Selector(t) {
+  let ssl = atom.create("ssl")
+  let closed = atom.create("ssl_closed")
+  let error = atom.create("ssl_error")
+
+  selector
+  |> process.select_record(ssl, 2, map_ssl_message(mapper))
+  |> process.select_record(closed, 1, map_ssl_message(mapper))
+  |> process.select_record(error, 2, map_ssl_message(mapper))
+}
+
+fn map_tcp_message(mapper: fn(Message) -> t) -> fn(Dynamic) -> t {
+  fn(message) { mapper(unsafe_decode_tcp(message)) }
+}
+
+fn map_ssl_message(mapper: fn(Message) -> t) -> fn(Dynamic) -> t {
+  fn(message) { mapper(unsafe_decode_ssl(message)) }
 }
 
 @external(erlang, "mug_ffi", "coerce_tcp_message")
-fn unsafe_decode(message: Dynamic) -> TcpMessage
+fn unsafe_decode_tcp(message: Dynamic) -> Message
+
+@external(erlang, "mug_ffi", "coerce_ssl_message")
+fn unsafe_decode_ssl(message: Dynamic) -> Message
